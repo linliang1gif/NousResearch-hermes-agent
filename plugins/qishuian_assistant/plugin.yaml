@@ -1,0 +1,17 @@
+name: qishuian_assistant
+version: 0.1.0
+description: "蓝点新生/企税安业务助手：企业微信入口复用 Hermes，提供外部知识库检索和只读采购订单查询工具。"
+author: NousResearch
+kind: backend
+requires_env:
+  - QISHUIAN_KB_INDEX_PATH or QISHUIAN_KB_ROOT
+optional_env:
+  - QISHUIAN_KB_ROOT
+  - QISHUIAN_KB_IMAGE_DIR
+  - QISHUIAN_INTERFACE_DOCS_DIR
+  - QISHUIAN_ALLOWED_USERS
+  - QISHUIAN_SYSTEM_API_BASE_URL
+  - QISHUIAN_SYSTEM_API_TOKEN
+provides_tools:
+  - qishuian_kb_search
+  - qishuian_purchase_order_query

@@ -508,7 +508,10 @@ TOOLSETS = {
 
     "hermes-wecom": {
         "description": "WeCom bot toolset - enterprise WeChat messaging (full access)",
-        "tools": _HERMES_CORE_TOOLS,
+        "tools": _HERMES_CORE_TOOLS + [
+            "qishuian_kb_search",
+            "qishuian_purchase_order_query",
+        ],
         "includes": []
     },
 

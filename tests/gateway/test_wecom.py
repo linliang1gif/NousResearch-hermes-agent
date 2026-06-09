@@ -167,19 +167,22 @@ class TestWeComQrScan:
 
 class TestWeComReplyMode:
     @pytest.mark.asyncio
-    async def test_send_uses_passive_reply_markdown_when_reply_context_exists(self):
+    async def test_group_send_uses_passive_reply_markdown_when_reply_context_exists(self):
         from gateway.platforms.wecom import WeComAdapter
 
         adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._group_chat_ids.add("group-123")
         adapter._reply_req_ids["msg-1"] = "req-1"
         adapter._send_reply_request = AsyncMock(
             return_value={"headers": {"req_id": "req-1"}, "errcode": 0}
         )
+        adapter._send_request = AsyncMock(return_value={"headers": {"req_id": "new"}, "errcode": 0})
 
-        result = await adapter.send("chat-123", "hello from reply", reply_to="msg-1")
+        result = await adapter.send("group-123", "hello from reply", reply_to="msg-1")
 
         assert result.success is True
         adapter._send_reply_request.assert_awaited_once()
+        adapter._send_request.assert_not_awaited()
         args = adapter._send_reply_request.await_args.args
         assert args[0] == "req-1"
         # msgtype: stream triggers WeCom errcode 600039 on many mobile clients
@@ -188,10 +191,35 @@ class TestWeComReplyMode:
         assert args[1]["markdown"]["content"] == "hello from reply"
 
     @pytest.mark.asyncio
-    async def test_send_image_file_uses_passive_reply_media_when_reply_context_exists(self):
+    async def test_dm_send_uses_proactive_payload_when_reply_context_exists(self):
+        from gateway.platforms.wecom import APP_CMD_SEND, WeComAdapter
+
+        adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._reply_req_ids["msg-1"] = "req-1"
+        adapter._send_reply_request = AsyncMock(
+            return_value={"headers": {"req_id": "req-1"}, "errcode": 0}
+        )
+        adapter._send_request = AsyncMock(return_value={"headers": {"req_id": "new"}, "errcode": 0})
+
+        result = await adapter.send("dm-123", "hello from reply", reply_to="msg-1")
+
+        assert result.success is True
+        adapter._send_reply_request.assert_not_awaited()
+        adapter._send_request.assert_awaited_once_with(
+            APP_CMD_SEND,
+            {
+                "chatid": "dm-123",
+                "msgtype": "markdown",
+                "markdown": {"content": "hello from reply"},
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_send_image_file_uses_passive_reply_media_when_group_reply_context_exists(self):
         from gateway.platforms.wecom import WeComAdapter
 
         adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._group_chat_ids.add("group-123")
         adapter._reply_req_ids["msg-1"] = "req-1"
         adapter._prepare_outbound_media = AsyncMock(
             return_value={
@@ -211,7 +239,7 @@ class TestWeComReplyMode:
             return_value={"headers": {"req_id": "req-1"}, "errcode": 0}
         )
 
-        result = await adapter.send_image_file("chat-123", "/tmp/demo.png", reply_to="msg-1")
+        result = await adapter.send_image_file("group-123", "/tmp/demo.png", reply_to="msg-1")
 
         assert result.success is True
         adapter._send_reply_request.assert_awaited_once()
@@ -585,6 +613,249 @@ class TestSend:
 
 
 class TestInboundMessages:
+    def test_on_message_sends_waiting_notice_before_handling_dm(self):
+        async def run_test():
+            from gateway.platforms.wecom import (
+                APP_CMD_SEND,
+                PROCESSING_NOTICE_TIMEOUT_SECONDS,
+                WeComAdapter,
+            )
+
+            adapter = WeComAdapter(PlatformConfig(enabled=True))
+            adapter._text_batch_delay_seconds = 0
+            adapter.handle_message = AsyncMock()
+            adapter._extract_media = AsyncMock(return_value=([], []))
+            adapter._send_request = AsyncMock(
+                return_value={"headers": {"req_id": "notice-1"}, "errcode": 0}
+            )
+
+            payload = {
+                "cmd": "aibot_msg_callback",
+                "headers": {"req_id": "req-1"},
+                "body": {
+                    "msgid": "msg-1",
+                    "chatid": "",
+                    "chattype": "single",
+                    "from": {"userid": "user-1"},
+                    "msgtype": "text",
+                    "text": {"content": "普通聊天"},
+                },
+            }
+
+            await adapter._on_message(payload)
+
+            adapter._send_request.assert_awaited_once_with(
+                APP_CMD_SEND,
+                {
+                    "chatid": "user-1",
+                    "msgtype": "markdown",
+                    "markdown": {
+                        "content": "大模型深度语义检索中，请稍后..."
+                    },
+                },
+                timeout=PROCESSING_NOTICE_TIMEOUT_SECONDS,
+            )
+            adapter.handle_message.assert_awaited_once()
+
+        asyncio.run(run_test())
+
+    def test_on_message_sends_waiting_notice_before_handling_group(self):
+        async def run_test():
+            from gateway.platforms.wecom import (
+                PROCESSING_NOTICE_TIMEOUT_SECONDS,
+                WeComAdapter,
+            )
+
+            adapter = WeComAdapter(PlatformConfig(enabled=True))
+            adapter._text_batch_delay_seconds = 0
+            adapter.handle_message = AsyncMock()
+            adapter._extract_media = AsyncMock(return_value=([], []))
+            adapter._send_request = AsyncMock()
+            adapter._send_reply_request = AsyncMock(
+                return_value={"headers": {"req_id": "req-1"}, "errcode": 0}
+            )
+
+            payload = {
+                "cmd": "aibot_msg_callback",
+                "headers": {"req_id": "req-1"},
+                "body": {
+                    "msgid": "msg-1",
+                    "chatid": "group-1",
+                    "chattype": "group",
+                    "from": {"userid": "user-1"},
+                    "msgtype": "text",
+                    "text": {"content": "普通聊天"},
+                },
+            }
+
+            await adapter._on_message(payload)
+
+            adapter._send_request.assert_not_awaited()
+            adapter._send_reply_request.assert_awaited_once_with(
+                "req-1",
+                {
+                    "msgtype": "markdown",
+                    "markdown": {
+                        "content": "大模型深度语义检索中，请稍后..."
+                    },
+                },
+                timeout=PROCESSING_NOTICE_TIMEOUT_SECONDS,
+            )
+            adapter.handle_message.assert_awaited_once()
+
+        asyncio.run(run_test())
+
+    def test_on_message_continues_when_waiting_notice_fails(self):
+        async def run_test():
+            from gateway.platforms.wecom import WeComAdapter
+
+            adapter = WeComAdapter(PlatformConfig(enabled=True))
+            adapter._text_batch_delay_seconds = 0
+            adapter.handle_message = AsyncMock()
+            adapter._extract_media = AsyncMock(return_value=([], []))
+            adapter._send_request = AsyncMock()
+            adapter._send_reply_request = AsyncMock(
+                side_effect=RuntimeError("not supported")
+            )
+
+            payload = {
+                "cmd": "aibot_msg_callback",
+                "headers": {"req_id": "req-1"},
+                "body": {
+                    "msgid": "msg-1",
+                    "chatid": "group-1",
+                    "chattype": "group",
+                    "from": {"userid": "user-1"},
+                    "msgtype": "text",
+                    "text": {"content": "普通聊天"},
+                },
+            }
+
+            await adapter._on_message(payload)
+
+            adapter._send_request.assert_not_awaited()
+            adapter._send_reply_request.assert_awaited_once()
+            adapter.handle_message.assert_awaited_once()
+
+        asyncio.run(run_test())
+
+    def test_on_message_fast_path_sends_reply_without_model_handler(self):
+        async def run_test():
+            from gateway.platforms.wecom import WeComAdapter
+
+            adapter = WeComAdapter(PlatformConfig(enabled=True))
+            adapter._text_batch_delay_seconds = 0
+            adapter.handle_message = AsyncMock()
+            adapter._extract_media = AsyncMock(return_value=([], []))
+            adapter._send_processing_notice = AsyncMock()
+            adapter.send = AsyncMock(
+                return_value=SendResult(success=True, message_id="reply-1")
+            )
+
+            payload = {
+                "cmd": "aibot_msg_callback",
+                "headers": {"req_id": "req-1"},
+                "body": {
+                    "msgid": "msg-1",
+                    "chatid": "",
+                    "chattype": "single",
+                    "from": {"userid": "user-1"},
+                    "msgtype": "text",
+                    "text": {"content": "提示语"},
+                },
+            }
+
+            await adapter._on_message(payload)
+
+            adapter._send_processing_notice.assert_awaited_once_with("user-1")
+            adapter.send.assert_awaited_once()
+            assert "蓝点新生助手已在线" in adapter.send.await_args.kwargs["content"]
+            adapter.handle_message.assert_not_awaited()
+
+        asyncio.run(run_test())
+
+    def test_on_message_fast_path_sends_media_tags_as_images(self, monkeypatch):
+        async def run_test():
+            import plugins.qishuian_assistant.router as router
+            from gateway.platforms.wecom import WeComAdapter
+
+            adapter = WeComAdapter(PlatformConfig(enabled=True))
+            adapter._text_batch_delay_seconds = 0
+            adapter.handle_message = AsyncMock()
+            adapter._extract_media = AsyncMock(return_value=([], []))
+            adapter._send_processing_notice = AsyncMock()
+            adapter.send = AsyncMock(
+                return_value=SendResult(success=True, message_id="reply-1")
+            )
+            adapter.send_image_file = AsyncMock(
+                return_value=SendResult(success=True, message_id="image-1")
+            )
+
+            monkeypatch.setattr(
+                router,
+                "handle_wecom_fast_path",
+                lambda text, user_id=None: "知识库答案：\n操作说明\nMEDIA:C:/kb/image1.png",
+            )
+
+            payload = {
+                "cmd": "aibot_msg_callback",
+                "headers": {"req_id": "req-1"},
+                "body": {
+                    "msgid": "msg-1",
+                    "chatid": "user-1",
+                    "from": {"userid": "allowed"},
+                    "msgtype": "text",
+                    "text": {"content": "反向开票申请单新增怎么操作"},
+                },
+            }
+
+            await adapter._on_message(payload)
+
+            adapter.send.assert_awaited_once()
+            assert "MEDIA:" not in adapter.send.await_args.kwargs["content"]
+            adapter.send_image_file.assert_awaited_once_with(
+                chat_id="user-1",
+                image_path="C:/kb/image1.png",
+                reply_to="msg-1",
+            )
+            adapter.handle_message.assert_not_awaited()
+
+        asyncio.run(run_test())
+
+    def test_on_message_fast_path_falls_back_to_model_when_unhandled(self):
+        async def run_test():
+            from gateway.platforms.wecom import WeComAdapter
+
+            adapter = WeComAdapter(PlatformConfig(enabled=True))
+            adapter._text_batch_delay_seconds = 0
+            adapter.handle_message = AsyncMock()
+            adapter._extract_media = AsyncMock(return_value=([], []))
+            adapter._send_processing_notice = AsyncMock()
+            adapter.send = AsyncMock(
+                return_value=SendResult(success=True, message_id="reply-1")
+            )
+
+            payload = {
+                "cmd": "aibot_msg_callback",
+                "headers": {"req_id": "req-1"},
+                "body": {
+                    "msgid": "msg-1",
+                    "chatid": "",
+                    "chattype": "single",
+                    "from": {"userid": "user-1"},
+                    "msgtype": "text",
+                    "text": {"content": "今天心情不错"},
+                },
+            }
+
+            await adapter._on_message(payload)
+
+            adapter._send_processing_notice.assert_awaited_once_with("user-1")
+            adapter.send.assert_not_awaited()
+            adapter.handle_message.assert_awaited_once()
+
+        asyncio.run(run_test())
+
     @pytest.mark.asyncio
     async def test_on_message_builds_event(self):
         from gateway.platforms.wecom import WeComAdapter
@@ -769,6 +1040,7 @@ class TestWeComZombieSessionFix:
 
         await adapter._on_message(payload)
         assert adapter._last_chat_req_ids["group-1"] == "req-abc"
+        assert "group-1" in adapter._group_chat_ids
 
     @pytest.mark.asyncio
     async def test_on_message_does_not_cache_blocked_sender_req_id(self):
@@ -829,6 +1101,7 @@ class TestWeComZombieSessionFix:
         from gateway.platforms.wecom import WeComAdapter
 
         adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._group_chat_ids.add("group-1")
         adapter._last_chat_req_ids["group-1"] = "inbound-req-42"
         adapter._send_reply_request = AsyncMock(
             return_value={"headers": {"req_id": "inbound-req-42"}, "errcode": 0}
@@ -847,6 +1120,27 @@ class TestWeComZombieSessionFix:
         assert args[0] == "inbound-req-42"
         assert args[1]["msgtype"] == "markdown"
         assert args[1]["markdown"]["content"] == "ping"
+
+    @pytest.mark.asyncio
+    async def test_dm_send_ignores_cached_req_id_and_uses_app_cmd_send(self):
+        """DM replies can arrive after the passive reply window, so use proactive send."""
+        from gateway.platforms.wecom import APP_CMD_SEND, WeComAdapter
+
+        adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._last_chat_req_ids["dm-1"] = "inbound-req-42"
+        adapter._send_reply_request = AsyncMock(
+            return_value={"headers": {"req_id": "inbound-req-42"}, "errcode": 0}
+        )
+        adapter._send_request = AsyncMock(
+            return_value={"headers": {"req_id": "new"}, "errcode": 0}
+        )
+
+        result = await adapter.send("dm-1", "ping", reply_to=None)
+
+        assert result.success is True
+        adapter._send_reply_request.assert_not_awaited()
+        adapter._send_request.assert_awaited_once()
+        assert adapter._send_request.await_args.args[0] == APP_CMD_SEND
 
     @pytest.mark.asyncio
     async def test_proactive_send_without_cached_req_id_uses_app_cmd_send(self):

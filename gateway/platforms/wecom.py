@@ -92,6 +92,8 @@ CONNECT_TIMEOUT_SECONDS = 20.0
 REQUEST_TIMEOUT_SECONDS = 15.0
 HEARTBEAT_INTERVAL_SECONDS = 30.0
 RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
+PROCESSING_NOTICE_TEXT = "大模型深度语义检索中，请稍后..."
+PROCESSING_NOTICE_TIMEOUT_SECONDS = 3.0
 
 DEDUP_MAX_SIZE = 1000
 
@@ -192,6 +194,7 @@ class WeComAdapter(BasePlatformAdapter):
         self._pending_text_batch_tasks: Dict[str, asyncio.Task] = {}
         self._device_id = uuid.uuid4().hex
         self._last_chat_req_ids: Dict[str, str] = {}
+        self._group_chat_ids: set[str] = set()
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -517,10 +520,10 @@ class WeComAdapter(BasePlatformAdapter):
             logger.debug("[%s] DM sender %s blocked by policy", self.name, sender_id)
             return
 
-        # Cache the inbound req_id after policy checks so proactive sends to
-        # this chat can fall back to APP_CMD_RESPONSE (required for groups —
-        # WeCom AI Bots cannot initiate APP_CMD_SEND in group chats).
-        self._remember_chat_req_id(chat_id, self._payload_req_id(payload))
+        # Cache the inbound req_id after policy checks so group sends can
+        # fall back to APP_CMD_RESPONSE. WeCom AI Bots cannot initiate
+        # APP_CMD_SEND in group chats, but DMs should use proactive send.
+        self._remember_chat_req_id(chat_id, self._payload_req_id(payload), is_group=is_group)
 
         text, reply_text = self._extract_text(body)
         # Strip leading @mention in group chats so slash commands like
@@ -564,7 +567,7 @@ class WeComAdapter(BasePlatformAdapter):
         if message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(event)
         else:
-            await self.handle_message(event)
+            await self._dispatch_event_with_processing_notice(event)
 
     # ------------------------------------------------------------------
     # Text message aggregation (handles WeCom client-side splits)
@@ -643,10 +646,92 @@ class WeComAdapter(BasePlatformAdapter):
                 "[WeCom] Flushing text batch %s (%d chars)",
                 key, len(event.text or ""),
             )
-            await self.handle_message(event)
+            await self._dispatch_event_with_processing_notice(event)
         finally:
             if self._pending_text_batch_tasks.get(key) is current_task:
                 self._pending_text_batch_tasks.pop(key, None)
+
+    async def _dispatch_event_with_processing_notice(self, event: MessageEvent) -> None:
+        await self._send_processing_notice(event.source.chat_id)
+        if await self._try_qishuian_fast_path(event):
+            return
+        await self.handle_message(event)
+
+    async def _try_qishuian_fast_path(self, event: MessageEvent) -> bool:
+        if event.message_type != MessageType.TEXT:
+            return False
+        try:
+            from plugins.qishuian_assistant.router import handle_wecom_fast_path
+
+            reply = await asyncio.to_thread(
+                handle_wecom_fast_path,
+                event.text or "",
+                user_id=getattr(event.source, "user_id", None),
+            )
+        except Exception as exc:
+            logger.warning("[%s] Qishuian fast path failed: %s", self.name, exc)
+            return False
+
+        if not reply:
+            return False
+
+        media_files, text_reply = BasePlatformAdapter.extract_media(reply)
+        if text_reply:
+            result = await self.send(
+                chat_id=event.source.chat_id,
+                content=text_reply,
+                reply_to=event.message_id,
+            )
+            if not result.success:
+                logger.warning("[%s] Qishuian fast path send failed: %s", self.name, result.error)
+        for media_path, is_voice in media_files:
+            if is_voice:
+                continue
+            suffix = Path(media_path).suffix.lower()
+            if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}:
+                result = await self.send_image_file(
+                    chat_id=event.source.chat_id,
+                    image_path=media_path,
+                    reply_to=event.message_id,
+                )
+            else:
+                result = await self.send_document(
+                    chat_id=event.source.chat_id,
+                    file_path=media_path,
+                    reply_to=event.message_id,
+                )
+            if not result.success:
+                logger.warning("[%s] Qishuian fast path media send failed: %s", self.name, result.error)
+        return True
+
+    async def _send_processing_notice(self, chat_id: str) -> None:
+        if not chat_id:
+            return
+        body = {
+            "msgtype": "markdown",
+            "markdown": {
+                "content": PROCESSING_NOTICE_TEXT[:self.MAX_MESSAGE_LENGTH]
+            },
+        }
+        try:
+            reply_req_id = self._last_chat_req_ids.get(chat_id) if chat_id in self._group_chat_ids else None
+            if reply_req_id:
+                response = await self._send_reply_request(
+                    reply_req_id,
+                    body,
+                    timeout=PROCESSING_NOTICE_TIMEOUT_SECONDS,
+                )
+            else:
+                response = await self._send_request(
+                    APP_CMD_SEND,
+                    {"chatid": chat_id, **body},
+                    timeout=PROCESSING_NOTICE_TIMEOUT_SECONDS,
+                )
+            error = self._response_error(response)
+            if error:
+                logger.debug("[%s] Processing notice send failed: %s", self.name, error)
+        except Exception as exc:
+            logger.debug("[%s] Processing notice send failed: %s", self.name, exc)
 
     @staticmethod
     def _extract_text(body: Dict[str, Any]) -> Tuple[str, Optional[str]]:
@@ -900,22 +985,24 @@ class WeComAdapter(BasePlatformAdapter):
         while len(self._reply_req_ids) > DEDUP_MAX_SIZE:
             self._reply_req_ids.pop(next(iter(self._reply_req_ids)))
 
-    def _remember_chat_req_id(self, chat_id: str, req_id: str) -> None:
+    def _remember_chat_req_id(self, chat_id: str, req_id: str, *, is_group: bool = False) -> None:
         """Cache the most recent inbound req_id per chat.
 
-        Used as a fallback reply target when we need to send into a group
-        without an explicit ``reply_to`` — WeCom AI Bots are blocked from
-        APP_CMD_SEND in groups and must use APP_CMD_RESPONSE bound to some
-        prior req_id. Bounded like _reply_req_ids so long-running gateways
-        don't leak memory across many chats.
+        Group chats need this as a fallback reply target because WeCom AI
+        Bots are blocked from APP_CMD_SEND in groups and must use
+        APP_CMD_RESPONSE bound to a prior req_id. DMs use proactive sends.
         """
         normalized_chat_id = str(chat_id or "").strip()
         normalized_req_id = str(req_id or "").strip()
         if not normalized_chat_id or not normalized_req_id:
             return
         self._last_chat_req_ids[normalized_chat_id] = normalized_req_id
+        if is_group:
+            self._group_chat_ids.add(normalized_chat_id)
         while len(self._last_chat_req_ids) > DEDUP_MAX_SIZE:
-            self._last_chat_req_ids.pop(next(iter(self._last_chat_req_ids)))
+            old_chat_id = next(iter(self._last_chat_req_ids))
+            self._last_chat_req_ids.pop(old_chat_id)
+            self._group_chat_ids.discard(old_chat_id)
 
     def _reply_req_id_for_message(self, reply_to: Optional[str]) -> Optional[str]:
         normalized = str(reply_to or "").strip()
@@ -1302,9 +1389,9 @@ class WeComAdapter(BasePlatformAdapter):
             )
             return SendResult(success=False, error=prepared["reject_reason"])
 
-        reply_req_id = self._reply_req_id_for_message(reply_to)
-        if not reply_req_id and chat_id in self._last_chat_req_ids:
-            reply_req_id = self._last_chat_req_ids[chat_id]
+        reply_req_id = self._reply_req_id_for_message(reply_to) if chat_id in self._group_chat_ids else None
+        if not reply_req_id and chat_id in self._group_chat_ids:
+            reply_req_id = self._last_chat_req_ids.get(chat_id)
 
         try:
             upload_result = await self._upload_media_bytes(
@@ -1372,10 +1459,10 @@ class WeComAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="chat_id is required")
 
         try:
-            reply_req_id = self._reply_req_id_for_message(reply_to)
+            reply_req_id = self._reply_req_id_for_message(reply_to) if chat_id in self._group_chat_ids else None
 
-            if not reply_req_id and chat_id in self._last_chat_req_ids:
-                reply_req_id = self._last_chat_req_ids[chat_id]
+            if not reply_req_id and chat_id in self._group_chat_ids:
+                reply_req_id = self._last_chat_req_ids.get(chat_id)
 
             if reply_req_id:
                 response = await self._send_reply_markdown(reply_req_id, content)

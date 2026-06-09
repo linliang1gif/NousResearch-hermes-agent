@@ -4119,6 +4119,20 @@ class BasePlatformAdapter(ABC):
                         reply_to=_reply_anchor,
                         metadata=_thread_metadata,
                     )
+                    if result.success:
+                        logger.info(
+                            "[%s] Response sent to %s message_id=%s",
+                            self.name,
+                            event.source.chat_id,
+                            result.message_id,
+                        )
+                    else:
+                        logger.warning(
+                            "[%s] Response send failed to %s: %s",
+                            self.name,
+                            event.source.chat_id,
+                            result.error,
+                        )
                     _record_delivery(result)
 
                     # Schedule auto-deletion of system-notice replies.
